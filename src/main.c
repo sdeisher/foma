@@ -11,6 +11,7 @@
  *   KNOB2 TONE   dark (averages a lot) .. bright (barely)
  *   KNOB3 POS    where along the string it's plucked: the harmonics at multiples of 1/POS vanish
  *   KNOB4 PICK   soft (rounded noise) .. hard (raw noise)
+ *   FX           the view: TRIP (a kaleidoscope the strings play) or LAB (the physics, plotted)
  *   HOME         a page explaining it
  *   USB-MIDI     notes in play too
  *
@@ -69,7 +70,8 @@ static volatile int32_t damp_q15; /* TONE: weight of the neighbour, 0 .. 0.5 */
 static struct {
   int8_t octave;
   uint8_t knob[4];
-} saved = {0, {70, 64, 46, 90}};
+  uint8_t lab; /* 0 the TRIP view, 1 the LAB view */
+} saved = {0, {70, 64, 46, 90}, 0};
 
 enum { K_DECAY,
        K_TONE,
@@ -180,7 +182,8 @@ static void update_voices(void) { /* the knobs act on ringing strings too */
 
 /* ---- plucking */
 static uint32_t rng = 0x12345678u;
-static int viz = -1; /* the voice on screen: the last one plucked */
+static uint8_t hue_kick; /* every pluck turns the TRIP view's colours */
+static int viz = -1;     /* the voice on screen: the last one plucked */
 
 static void make_pluck(int16_t *e, uint32_t n, int vel) {
   int32_t a = 1638 + saved.knob[K_PICK] * 31129 / 127; /* PICK: soft = smoothed noise */
@@ -250,6 +253,7 @@ static void pluck(int note, int vel) {
   update_voices();
   voice[pick].pending = add ? 2 : 1;
   viz = pick;
+  hue_kick += 37;
 }
 
 static void release(int note) {
@@ -275,8 +279,8 @@ static uint8_t help;
 
 static void draw_header(void) {
   rect(0, 0, SCREEN_W, 16, BLACK);
-  text(4, 0, "KARPLUS-STRONG", ACCENT, FONT_SMALL);
-  text(SCREEN_W - 4 - text_width("HOME: HOW", FONT_SMALL), 0, "HOME: HOW", DIM, FONT_SMALL);
+  text(4, 0, "STRING", ACCENT, FONT_SMALL);
+  text(SCREEN_W - 4 - text_width("FX:TRIP HOME:?", FONT_SMALL), 0, "FX:TRIP HOME:?", DIM, FONT_SMALL);
 }
 
 static void draw_string(void) { /* the string's shape, from the loop: y(x) = loop[x] - loop[N - x] */
@@ -330,11 +334,10 @@ static int missing(int k) { /* harmonic k has a node at POS, so the pluck can't 
   return f < 3600 || f > 65536 - 3600;
 }
 
-static void draw_spectrum(void) { /* the first 16 harmonics of the string, now: a DFT over one period */
+static int harm[HARM + 1]; /* the string's harmonics now, 1 .. 16: 0 .. 38, 1 = 1.5 dB */
+
+static void harmonics(void) { /* a DFT over one period of the string on screen */
   static int32_t x[128];
-  int base = SPEC_Y + SPEC_H - 8;
-  rect(0, SPEC_Y, SCREEN_W, SPEC_H, BLACK);
-  line(4, base + 1, SCREEN_W - 5, base + 1, DIM);
   int on = viz >= 0 && voice[viz].active;
   if (on) {
     const int32_t *b = loopbuf[viz];
@@ -344,7 +347,7 @@ static void draw_spectrum(void) { /* the first 16 harmonics of the string, now: 
     }
   }
   for (int k = 1; k <= HARM; k++) {
-    int bx = 8 + (k - 1) * 14, h = 0;
+    int h = 0;
     if (on) {
       int64_t re = 0, im = 0;
       for (uint32_t i = 0; i < 128; i++) {
@@ -355,12 +358,23 @@ static void draw_spectrum(void) { /* the first 16 harmonics of the string, now: 
       uint64_t ar = (uint64_t)(re < 0 ? -re : re) >> 14, ai = (uint64_t)(im < 0 ? -im : im) >> 14;
       uint64_t mx = ar > ai ? ar : ai, mn = ar > ai ? ai : ar;
       uint64_t mag = mx + (mn * 3 >> 3);
-      h = (log2q3(mag > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)mag) - 84) / 2; /* 1 px = 1.5 dB */
+      h = (log2q3(mag > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)mag) - 84) / 2;
       h = h < 0 ? 0 : h > 38 ? 38
                              : h;
     }
-    if (h) {
-      rect(bx, base - h, 11, h, RGB(255, 210 - k * 9, 50 + k * 12));
+    harm[k] = h;
+  }
+}
+
+static void draw_spectrum(void) {
+  int base = SPEC_Y + SPEC_H - 8;
+  rect(0, SPEC_Y, SCREEN_W, SPEC_H, BLACK);
+  line(4, base + 1, SCREEN_W - 5, base + 1, DIM);
+  harmonics();
+  for (int k = 1; k <= HARM; k++) {
+    int bx = 8 + (k - 1) * 14;
+    if (harm[k]) {
+      rect(bx, base - harm[k], 11, harm[k], RGB(255, 210 - k * 9, 50 + k * 12));
     }
     if (missing(k)) {
       rect(bx, base + 3, 11, 2, RED);
@@ -481,13 +495,216 @@ static void draw_help(void) {
       "4 Scale it down (DECAY).",
       "POS: plucking at 1/5 kills",
       "  harmonics 5, 10, 15...",
-      "",
+      "FX: the TRIP / LAB view",
       "HOME: back",
   };
   clear(BLACK);
   for (int i = 0; i < (int)(sizeof L / sizeof L[0]); i++) {
     text(4, i * 16, L[i], i ? WHITE : ACCENT, FONT_SMALL);
   }
+}
+
+/* ---- the TRIP view: a kaleidoscope the strings play.
+ * Every pixel mixes four colour waves in polar coordinates, folded into 6 mirrored slices: ripples from the
+ * centre (spaced by the pitch: low notes ripple wide), turning petals, a spiral, and a warp. The string's
+ * first four harmonics set how strong each wave is, its loudness the brightness, each pluck turns the
+ * colours. Over that, every ringing string is a glowing ring: its real shape, wrapped 6 times round, low
+ * notes outside, coloured by note name (C red .. B violet).
+ * The screen is painted in 20-row strips, one each pass of loop() (~6 ms to send), so the keys stay quick:
+ * a whole picture every 12 passes. */
+#define STRIP 20
+#define CX 120
+#define CY 120
+static uint8_t qang[121 * 121] POOL; /* for a quarter of the screen: each pixel's angle (256 a turn) ... */
+static uint8_t qrad[121 * 121] POOL; /* ... and distance from the centre */
+static int8_t sin8[256];
+static uint32_t rainbow[256]; /* 0xRRGGBB, round the colour wheel */
+static uint16_t pal[256];     /* the same, at this picture's brightness */
+static struct {
+  int tt, kr, hue, w[4], nring;
+  struct {
+    int r;
+    uint16_t col;
+    int8_t d[64];
+  } ring[VOICES];
+} fx;
+static char msg[32];
+static uint32_t msg_until;
+
+static uint32_t isqrt(uint32_t v) {
+  uint32_t r = 0, b = 1u << 30;
+  while (b > v) {
+    b >>= 2;
+  }
+  while (b) {
+    if (v >= r + b) {
+      v -= r + b;
+      r = (r >> 1) + b;
+    } else {
+      r >>= 1;
+    }
+    b >>= 2;
+  }
+  return r;
+}
+
+static uint16_t rgb24(uint32_t c, int br) {
+  return RGB(((c >> 16) & 255) * br >> 8, ((c >> 8) & 255) * br >> 8, (c & 255) * br >> 8);
+}
+
+static void trip_init(void) {
+  for (int i = 0; i < 256; i++) {
+    sin8[i] = (int8_t)(sine((uint32_t)i << 24) / 258);
+    int f = (i * 6) & 255, q = 255 - f, r, g, b;
+    switch ((i * 6) >> 8) {
+      case 0:
+        r = 255, g = f, b = 0;
+        break;
+      case 1:
+        r = q, g = 255, b = 0;
+        break;
+      case 2:
+        r = 0, g = 255, b = f;
+        break;
+      case 3:
+        r = 0, g = q, b = 255;
+        break;
+      case 4:
+        r = f, g = 0, b = 255;
+        break;
+      default:
+        r = 255, g = 0, b = q;
+    }
+    rainbow[i] = (uint32_t)r << 16 | (uint32_t)g << 8 | (uint32_t)b;
+  }
+  for (int dy = 0; dy <= 120; dy++) {
+    for (int dx = 0; dx <= 120; dx++) {
+      int lo = 0, hi = 64; /* the angle: where dx sin(a) = dy cos(a), by halving */
+      while (lo < hi) {
+        int mid = (lo + hi) / 2;
+        if (dx * sine((uint32_t)mid << 24) - dy * sine(((uint32_t)mid << 24) + 0x40000000u) < 0) {
+          lo = mid + 1;
+        } else {
+          hi = mid;
+        }
+      }
+      uint32_t r = isqrt((uint32_t)(dx * dx + dy * dy));
+      qang[dy * 121 + dx] = (uint8_t)lo;
+      qrad[dy * 121 + dx] = (uint8_t)(r > 255 ? 255 : r);
+    }
+  }
+}
+
+static void trip_frame(void) { /* once a picture: read the strings */
+  fx.tt = (int)(millis() >> 5);
+  harmonics();
+  int32_t loud = 0;
+  fx.nring = 0;
+  for (int v = 0; v < VOICES; v++) {
+    if (!voice[v].active) {
+      continue;
+    }
+    loud = voice[v].peak > loud ? voice[v].peak : loud;
+    int note = voice[v].note, r = 118 - (note - 41) * 2; /* 2 px a semitone: chords spread out */
+    const int32_t *b = loopbuf[v];
+    uint32_t w = voice[v].w, n = voice[v].period >> 16, half = n / 2;
+    int lvl = log2q3((uint32_t)(voice[v].peak >> FINE)); /* a fading string fades to its colour's dark */
+    lvl = lvl > 104 ? 256 : lvl < 40 ? 64
+                                     : 64 + (lvl - 40) * 3;
+    fx.ring[fx.nring].r = r < 16 ? 16 : r > 116 ? 116
+                                                : r;
+    fx.ring[fx.nring].col = rgb24(rainbow[(note % 12) * 21], lvl > 255 ? 255 : lvl);
+    for (uint32_t i = 0; i < 64; i++) { /* the string's shape, as in the LAB view */
+      uint32_t x = i * half / 64;
+      int32_t val = (b[(w - 1 - x) & MASK] - b[(w - 1 - n + x) & MASK]) >> FINE;
+      int32_t d = (val * 128) >> 16;
+      fx.ring[fx.nring].d[i] = (int8_t)(d > 20 ? 20 : d < -20 ? -20
+                                                              : d);
+    }
+    fx.nring++;
+  }
+  int lg = log2q3((uint32_t)(loud >> FINE)), br = 70 + (lg - 16) * 2; /* the background stays below the rings */
+  br = br < 70 ? 70 : br > 200 ? 200
+                               : br;
+  fx.hue = (fx.tt >> 1) + hue_kick;
+  for (int i = 0; i < 256; i++) {
+    pal[i] = rgb24(rainbow[i], br);
+  }
+  for (int k = 0; k < 4; k++) {
+    fx.w[k] = 24 + harm[k + 1];
+  }
+  fx.kr = viz >= 0 ? 2 + 600 / (int)(voice[viz].period >> 16) : 3;
+  fx.kr = fx.kr > 24 ? 24 : fx.kr;
+}
+
+static void shadow_text(int y, const char *s, uint16_t c) {
+  int x = (SCREEN_W - text_width(s, FONT_SMALL)) / 2;
+  text(x + 1, y + 1, s, BLACK, FONT_SMALL);
+  text(x, y, s, c, FONT_SMALL);
+}
+
+static void trip_strip(int y0) {
+  int tt = fx.tt;
+  for (int y = y0; y < y0 + STRIP; y++) {
+    int dy = y - CY, ady = dy < 0 ? -dy : dy;
+    for (int x = 0; x < SCREEN_W; x++) {
+      int dx = x - CX, adx = dx < 0 ? -dx : dx, qi = ady * 121 + adx;
+      int a = qang[qi], r = qrad[qi];
+      a = dx < 0 ? 128 - a : a;
+      a = (dy < 0 ? 256 - a : a) & 255;
+      int fa = (a * 3) & 255; /* three slices, each mirrored: six */
+      fa = fa & 128 ? 255 - fa : fa;
+      int v = sin8[(r * fx.kr - tt * 3) & 255] * fx.w[0]    /* ripples */
+              + sin8[(fa * 3 + tt) & 255] * fx.w[1]         /* petals */
+              + sin8[(a + r / 2 + tt * 2) & 255] * fx.w[2]  /* spiral */
+              + sin8[((fa * r >> 6) - tt) & 255] * fx.w[3]; /* warp */
+      uint16_t c = pal[((v >> 7) + fx.hue) & 255];
+      for (int i = 0; i < fx.nring; i++) {
+        int dr = r - fx.ring[i].r - fx.ring[i].d[fa >> 1];
+        dr = dr < 0 ? -dr : dr;
+        if (dr == 0) { /* white-hot in the middle, its colour, then a dark edge so it stands out */
+          c = (uint16_t)(((fx.ring[i].col & 0xF7DE) >> 1) + 0x7BEF);
+        } else if (dr <= 2) {
+          c = fx.ring[i].col;
+        } else if (dr <= 4) {
+          c = (c >> 2) & 0x39E7;
+        }
+      }
+      pixel(x, y, c);
+    }
+  }
+  if (y0 == 0 && millis() < msg_until) { /* a knob turned */
+    shadow_text(2, msg, WHITE);
+  }
+  if (y0 == SCREEN_H - STRIP) { /* the note */
+    char s[40], n[12];
+    int at = 0;
+    if (viz < 0) {
+      at += append(s, "PLAY A KEY  -  FX: LAB VIEW");
+    } else {
+      static const char *const NAME[12] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
+      int note = voice[viz].note;
+      at += append(s + at, NAME[note % 12]);
+      format_int(n, note / 12 - 1);
+      at += append(s + at, n);
+      at += append(s + at, "  ");
+      format_int(n, (int32_t)((SAMPLE_RATE * 65536u) / voice[viz].period));
+      at += append(s + at, n);
+      append(s + at, " HZ");
+    }
+    shadow_text(SCREEN_H - 18, s, WHITE);
+  }
+}
+
+static void knob_message(int k) {
+  static const char *const NAME[4] = {"DECAY ", "TONE ", "POS ", "PICK "};
+  static const char *const UNIT[4] = {" S", "", " %", ""};
+  char v[16];
+  int at = append(msg, NAME[k]);
+  knob_value(k, v);
+  at += append(msg + at, v);
+  append(msg + at, UNIT[k]);
+  msg_until = millis() + 1500;
 }
 
 /* detents turned this pass -> steps: a slow turn is 1 a detent, a fast spin up to 4 */
@@ -512,15 +729,20 @@ void setup(void) {
       saved.knob[k] = 64;
     }
   }
+  saved.lab &= 1;
   update_voices();
-  draw_all();
-  print("STRING: Karplus-Strong. Play the keys; HOME explains.");
+  trip_init();
+  clear(BLACK);
+  if (saved.lab) {
+    draw_all();
+  }
+  print("STRING: Karplus-Strong. Play the keys; FX: TRIP / LAB view; HOME explains.");
 }
 
 void loop(void) {
   static uint8_t held[KEY_COUNT];
   static uint32_t changed_at, last_string, last_spec;
-  static int dirty, was_on;
+  static int dirty, was_on, strip;
   int base = KEY_FIRST_NOTE + 12 * saved.octave;
   uint8_t st, d1, d2;
   int plucked = 0;
@@ -563,13 +785,21 @@ void loop(void) {
       saved.knob[k] = (uint8_t)v;
       changed = 1;
       update_voices();
-      if (!help) {
+      knob_message(k);
+      if (!help && saved.lab) {
         draw_knob(k);
         if (k == K_POS) {
           draw_caption();
           draw_string();
         }
       }
+    }
+  }
+  if (button_pressed(BTN_FX)) {
+    saved.lab ^= 1;
+    changed = 1;
+    if (!help) {
+      saved.lab ? draw_all() : clear(BLACK);
     }
   }
   if (changed) {
@@ -579,27 +809,36 @@ void loop(void) {
 
   if (button_pressed(BTN_HOME)) {
     help = !help;
-    help ? draw_help() : draw_all();
+    help ? draw_help() : saved.lab ? draw_all()
+                                   : (void)0; /* the TRIP view paints over it */
   }
   led_button(BTN_HOME, help);
-  if (help) {
-    return;
-  }
+  led_button(BTN_FX, !saved.lab);
 
-  /* the moving pictures: the string ~25 times a second, the harmonics ~8 (each row sent costs ~0.3 ms) */
   uint32_t now = millis();
-  int on = viz >= 0 && voice[viz].active;
-  if (plucked) {
-    draw_info();
-  }
-  if ((on || was_on) && now - last_string >= 40) {
-    last_string = now;
-    draw_string();
-  }
-  if ((on || was_on || plucked) && now - last_spec >= 120) {
-    last_spec = now;
-    draw_spectrum();
-    was_on = on;
+  if (help) {
+    /* nothing moves */
+  } else if (!saved.lab) {
+    if (strip == 0) {
+      trip_frame();
+    }
+    trip_strip(strip * STRIP);
+    strip = (strip + 1) % (SCREEN_H / STRIP);
+  } else {
+    /* the moving pictures: the string ~25 times a second, the harmonics ~8, never both in one pass (each row
+     * sent costs ~0.3 ms, and the keys wait for it) */
+    int on = viz >= 0 && voice[viz].active;
+    if (plucked) {
+      draw_info();
+    }
+    if ((on || was_on) && now - last_string >= 40) {
+      last_string = now;
+      draw_string();
+    } else if ((on || was_on || plucked) && now - last_spec >= 120) {
+      last_spec = now;
+      draw_spectrum();
+      was_on = on;
+    }
   }
 
   int quiet = 1;
